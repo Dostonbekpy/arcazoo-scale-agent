@@ -2,8 +2,8 @@
 
 Kassa kompyuterida (Windows) ishlaydi. Har N daqiqada Odoo'dan vaznli
 tovarlarni oladi, oldingi yuklangan holat bilan solishtiradi va faqat
-o'zgarganlarini Штрих-М «Драйвер весов» (COM obyekt AddIn.DrvLP) orqali
-taroziga yozadi.
+o'zgarganlarini Штрих-Принт taroziga to'g'ridan-to'g'ri, drayversiz yozadi:
+Ethernet/UDP, «Штрих» protokoli 1.6 (tarozi porti 1111, parol 30).
 
 Ishga tushirish:
     scale_agent.exe --test        # Odoo va tarozi bilan aloqani tekshirish
@@ -18,6 +18,8 @@ import hashlib
 import json
 import logging
 import os
+import socket
+import struct
 import sys
 import time
 import urllib.request
@@ -111,63 +113,101 @@ def split_name(name, n):
 
 
 class Scale:
-    """Штрих-М «Драйвер весов» (AddIn.DrvLP) ustidan yupqa qatlam."""
+    """Штрих-Принт tarozisi bilan drayversiz ishlash: Ethernet/UDP, «Штрих» protokoli 1.6.
+
+    Paket:  STX(0x02) | LEN | CMD | parol (4 ASCII, "0030") | ma'lumot
+    Javob:  STX | LEN | CMD | xato kodi | ma'lumot
+    """
+
+    STX = 0x02
+    BUSY = 0x0B
+    PRODUCT = struct.Struct("<I28s28sIHHHHB4s")  # oddiy PLU yozuvi (0x50 / 0x51)
+    ERRORS = {
+        120: "noma'lum buyruq", 121: "paket uzunligi noto'g'ri", 122: "parol noto'g'ri",
+        123: "tarozi bu holatda buyruqni bajara olmaydi", 124: "parametr noto'g'ri",
+        128: "PLU raqami ruxsat etilgan oraliqdan tashqarida", 130: "tovar kodi noto'g'ri",
+        131: "narx juda katta", 132: "saqlash muddati noto'g'ri", 140: "PLU bo'sh",
+        170: "parol 5 marta xato kiritildi, tarozi bloklandi",
+    }
 
     def __init__(self, cfg):
         self.cfg = cfg
-        self.drv = None
-
-    def _check(self, what):
-        rc = self.drv.ResultCode
-        if rc != 0:
-            raise RuntimeError(f"Tarozi ({what}): {rc} {self.drv.ResultCodeDescription}")
+        self.host = cfg.get("remote_host", "").strip()
+        self.port = int(cfg.get("remote_port") or 1111)
+        self.local_port = int(cfg.get("local_port") or 0)
+        self.timeout = float(cfg.get("timeout") or 1.5)
+        self.retries = int(cfg.get("retries") or 3)
+        self.password = f"{int(cfg.get('password') or 30):04d}".encode("ascii")
+        self.sock = None
 
     def connect(self):
-        import win32com.client  # pywin32
-        self.drv = win32com.client.Dispatch("AddIn.DrvLP")
-        s = self.cfg
-        if s.get("password"):
-            self.drv.Password = int(s["password"])
-        # Ulanish sozlamalari bo'sh qoldirilsa, drayverning o'z sozlamasi
-        # («Тест драйвера весов» dasturida saqlangan) ishlatiladi.
-        if s.get("remote_host"):
-            self.drv.RemoteHost = s["remote_host"]
-        if s.get("port_number"):
-            self.drv.PortNumber = int(s["port_number"])
-        if s.get("baud_rate"):
-            self.drv.BaudRate = int(s["baud_rate"])
-        if s.get("timeout"):
-            self.drv.Timeout = int(s["timeout"])
-        self.drv.Connect()
-        self._check("ulanish")
+        if not self.host:
+            raise RuntimeError("config.ini: [scale] remote_host (tarozi IP manzili) yozilmagan")
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("", self.local_port))
+        self.sock.settimeout(self.timeout)
+        ident = self.command(0xFC, b"", with_password=False)
+        name = ident[6:].split(b"\0", 1)[0].decode("cp1251", "replace")
+        self.max_plu = struct.unpack("<H", self.command(0xD0)[:2])[0]
+        log.info("Tarozi: %s (%s:%d), PLU sig'imi %d", name or "?", self.host, self.port, self.max_plu)
 
     def disconnect(self):
-        if self.drv is not None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def command(self, cmd, data=b"", with_password=True):
+        body = bytes((cmd,)) + (self.password if with_password else b"") + data
+        packet = bytes((self.STX, len(body))) + body
+        last = "javob yo'q"
+        for attempt in range(self.retries):
+            self.sock.sendto(packet, (self.host, self.port))
             try:
-                self.drv.Disconnect()
-            except Exception:
-                pass
-            self.drv = None
+                while True:
+                    resp, addr = self.sock.recvfrom(4096)
+                    if addr[0] == self.host:
+                        break
+            except socket.timeout:
+                last = f"tarozi {self.timeout:g} s ichida javob bermadi"
+                continue
+            if resp[:1] == bytes((self.BUSY,)):
+                last = "tarozi boshqa dastur bilan band"
+                time.sleep(1)
+                continue
+            if len(resp) < 4 or resp[0] != self.STX or resp[2] != cmd:
+                last = f"tushunarsiz javob: {resp[:16].hex()}"
+                continue
+            err = resp[3]
+            if err:
+                raise ScaleError(err, self.ERRORS.get(err, "noma'lum xato"))
+            return resp[4:]
+        raise RuntimeError(f"Tarozi ({self.host}): {last}")
 
     def read_plu(self, plu):
-        self.drv.PLUNumber = plu
-        self.drv.GetPLUDataEx()
-        if self.drv.ResultCode == 140:  # bo'sh PLU
-            return None
-        self._check(f"PLU {plu} o'qish")
-        return {"plu": plu, "code": self.drv.ItemCode, "name": self.drv.NameFirst, "price": self.drv.Price}
+        try:
+            data = self.command(0x51, struct.pack("<H", plu))
+        except ScaleError as e:
+            if e.code in (139, 140):
+                return None
+            raise
+        code, n1, n2, price, *_ = self.PRODUCT.unpack(data[:self.PRODUCT.size])
+        dec = lambda b: b.split(b"\0", 1)[0].rstrip().decode("cp1251", "replace")
+        return {"plu": plu, "code": code, "name": (dec(n1) + " " + dec(n2)).strip(), "price": price}
 
     def write_plu(self, plu, item, name_len, group_code, shelf_life):
+        if not 1 <= plu <= self.max_plu:
+            raise RuntimeError(f"PLU {plu} tarozi sig'imidan ({self.max_plu}) katta: plu_mode = seq qiling")
         first, second = split_name(item["name"], name_len)
-        self.drv.PLUNumber = plu
-        self.drv.ItemCode = item["code"]
-        self.drv.NameFirst = first
-        self.drv.NameSecond = second
-        self.drv.Price = item["price"]
-        self.drv.GroupCode = group_code
-        self.drv.ShelfLife = shelf_life
-        self.drv.SetPLUDataEx()
-        self._check(f"PLU {plu} yozish")
+        enc = lambda s: s.encode("cp1251", "replace")[:28].ljust(28, b"\0")
+        record = self.PRODUCT.pack(item["code"], enc(first), enc(second), int(item["price"]),
+                                   shelf_life, 0, group_code, 0, 0, b"\0" * 4)
+        self.command(0x50, struct.pack("<H", plu) + record)
+
+
+class ScaleError(RuntimeError):
+    def __init__(self, code, text):
+        super().__init__(f"tarozi xatosi {code}: {text}")
+        self.code = code
 
 
 # ---------------------------------------------------------------- sync
@@ -236,6 +276,12 @@ def sync(cfg, dry_run=False, full=False):
     ok = 0
     try:
         scale.connect()
+        if s.get("plu_mode", "code") == "code":
+            biggest = max(int(c) for c in items)
+            if biggest > scale.max_plu:
+                raise RuntimeError(
+                    f"Eng katta 1C kodi {biggest}, tarozi esa {scale.max_plu} ta PLU sig'diradi. "
+                    "config.ini da plu_mode = seq qiling")
         for c in sorted(changed, key=int):
             it = items[c]
             try:
@@ -243,6 +289,10 @@ def sync(cfg, dry_run=False, full=False):
                                 int(s.get("group_code", "0")), int(s.get("shelf_life", "0")))
                 done[c] = item_hash(it)
                 ok += 1
+            except ScaleError as e:
+                if e.code in (122, 170):
+                    raise
+                log.error("%s: %s", c, e)
             except Exception as e:  # bitta tovar xatosi qolganlarini to'xtatmasin
                 log.error("%s: %s", c, e)
     finally:
@@ -288,6 +338,12 @@ def main():
     while True:
         try:
             sync(cfg)
+        except ScaleError as e:
+            if e.code in (122, 170):
+                # Tarozi 5 ta noto'g'ri paroldan keyin bloklanadi: qayta urinmaymiz.
+                log.error("%s. Agent to'xtadi: config.ini dagi password ni tuzatib, qayta ishga tushiring", e)
+                return
+            log.error("Sinxronlash xatosi: %s", e)
         except Exception as e:
             log.error("Sinxronlash xatosi: %s", e)
         time.sleep(interval)
