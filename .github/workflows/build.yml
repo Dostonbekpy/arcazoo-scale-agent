@@ -1,0 +1,28 @@
+name: Build scale_agent.exe
+
+on:
+  push:
+    paths: ["scale_agent.py", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x86
+      - run: pip install pywin32 pyinstaller
+      - run: pyinstaller --onefile --console --name scale_agent --hidden-import win32com.client scale_agent.py
+      - run: |
+          mkdir release
+          copy dist\scale_agent.exe release\
+          copy config.ini release\
+          copy install_autostart.bat release\
+          copy README.md release\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arcazoo-scale-agent
+          path: release
